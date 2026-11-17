@@ -36,6 +36,8 @@ if not uploaded_files:
     st.info("Upload a CSV dataset to continue.")
     st.stop()
 
+
+
 try:
     conn = create_database(uploaded_files)
     schema = extract_schema(conn)
@@ -89,6 +91,9 @@ if st.button("Generate SQL", type="primary"):
             st.error(
                 f"LLM generation failed: {error}"
             )
+
+
+
 if "result" in st.session_state:
 
     result = st.session_state.result
@@ -113,13 +118,19 @@ if "result" in st.session_state:
         st.write("Explanation:")
 
         st.write(result["explanation"])
+
+
+
         st.header("5. SQL Validation")
 
         valid, message = validate_sql(sql)
 
         if valid:
 
-            st.success(message)           
+            st.success(message)
+
+
+
             if st.button("Execute SQL"):
 
                 try:
@@ -177,6 +188,9 @@ if "result" in st.session_state:
                         rows,
                         columns=columns
                     )
+
+
+
                     st.header("6. Query Results")
 
                     st.success(
@@ -196,7 +210,10 @@ if "result" in st.session_state:
                     )
         else:
 
-            s\t.error(message)
+            st.error(message)
+
+
+
 st.divider()
 
 st.caption(
