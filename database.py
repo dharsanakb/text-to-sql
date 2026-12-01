@@ -3,7 +3,6 @@ import pandas as pd
 import re
 import json
 
-
 def clean_table_name(filename):
     name = filename.rsplit(".", 1)[0].lower()
     name = re.sub(r"\W+", "_", name).strip("_")
@@ -58,6 +57,7 @@ def create_database(uploaded_files):
     return conn
 
 
+
 def extract_schema(conn):
     cursor = conn.cursor()
 
@@ -68,20 +68,59 @@ def extract_schema(conn):
         ORDER BY name
     """).fetchall()
 
-    schema = ""
+    schema_parts = []
+    table_columns = {}
 
     for (table_name,) in tables:
         columns = cursor.execute(
             f'PRAGMA table_info("{table_name}")'
         ).fetchall()
 
-        schema += f"\nTable: {table_name}\n"
-        schema += "Columns:\n"
+        table_columns[table_name] = []
+
+        schema_parts.append(f"\nTable: {table_name}")
+        schema_parts.append("Columns:")
 
         for column in columns:
-            schema += f"- {column[1]} ({column[2]})\n"
+            column_name = column[1]
+            column_type = column[2] or "UNKNOWN"
 
-    return schema
+            table_columns[table_name].append(column_name)
+
+            schema_parts.append(
+                f"- {column_name} ({column_type})"
+            )
+
+    schema_parts.append("\nCandidate Relationships:")
+    schema_parts.append(
+        "These are inferred from identical column names. "
+        "They are not confirmed foreign-key relationships."
+    )
+
+    candidates = []
+
+    table_names = list(table_columns.keys())
+
+    for i, left_table in enumerate(table_names):
+        for right_table in table_names[i + 1:]:
+            common_columns = (
+                set(table_columns[left_table])
+                & set(table_columns[right_table])
+            )
+
+            for column_name in sorted(common_columns):
+                candidates.append(
+                    f"- {left_table}.{column_name} = "
+                    f"{right_table}.{column_name} "
+                    "(inferred, not verified)"
+                )
+
+    if candidates:
+        schema_parts.extend(candidates)
+    else:
+        schema_parts.append("- No candidate relationships found.")
+
+    return "\n".join(schema_parts)
 
 
 def schema_to_json(schema):

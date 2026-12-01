@@ -1,10 +1,11 @@
+
 import streamlit as st
 import pandas as pd
-import sqlite3
 
 from database import create_database, extract_schema
-from llm_generator import generate_sql
-from sql_validator import validate_sql
+from pipeline import run_pipeline
+from agents.refiner_agent import execute_readonly
+
 
 st.set_page_config(
     page_title="AgentSQL",
@@ -14,15 +15,16 @@ st.set_page_config(
 st.title("AgentSQL")
 
 st.subheader(
-    "Schema-Guided Natural Language to SQL System"
+    "Multi-Agent Natural Language to SQL System"
 )
 
 st.write(
     "Ask questions in English and generate SQL "
-    "using the Qwen2.5-Coder open-weight LLM."
+    "using collaborative AI agents powered by Ollama."
 )
 
 st.divider()
+
 
 st.header("1. Upload CSV Dataset")
 
@@ -36,148 +38,235 @@ if not uploaded_files:
     st.info("Upload a CSV dataset to continue.")
     st.stop()
 
+
 try:
+
     conn = create_database(uploaded_files)
+
     schema = extract_schema(conn)
+
     st.success("Database created successfully!")
+
 except Exception as error:
+
     st.error(f"Database error: {error}")
     st.stop()
 
+
 st.header("2. Database Schema")
+
 with st.expander("View tables and columns"):
 
     st.code(schema)
+
 
 st.header("3. Ask Your Question")
 
 question = st.text_area(
     "Enter your question",
-
     placeholder=(
-        "Example: Find the customer who has "
-        "the highest total spending."
+        "Example: Find the entity with "
+        "the highest total value."
     )
 )
 
+
 if st.button("Generate SQL", type="primary"):
+
     if not question.strip():
 
         st.warning("Please enter a question.")
 
     else:
 
-        st.session_state.pop("result", None)
+        st.session_state.pop("pipeline_result", None)
 
         try:
 
             with st.spinner(
-                "Qwen is understanding your question "
-                "and generating SQL..."
+                "Agents are processing your question..."
             ):
 
-                result = generate_sql(
+                result = run_pipeline(
                     question,
-                    schema
+                    schema,
+                    conn
                 )
 
-            st.session_state.result = result
+            st.session_state.pipeline_result = result
             st.session_state.question = question
 
         except Exception as error:
 
             st.error(
-                f"LLM generation failed: {error}"
+                f"Agent pipeline failed: {error}"
             )
-if "result" in st.session_state:
 
-    result = st.session_state.result
 
-    st.header("4. LLM Output")
+if "pipeline_result" in st.session_state:
+
+    result = st.session_state.pipeline_result
+
+    st.divider()
+    st.header("4. Agent Execution Details")
+
+
+    if "intent" in result:
+
+        with st.expander(
+            "Agent 1 - Decomposer Agent",
+            expanded=True
+        ):
+
+            st.write(
+                "Structured understanding of the user's question."
+            )
+
+            st.json(result["intent"])
+
+
+    if "selection" in result:
+
+        with st.expander(
+            "Agent 2 - Selector Agent",
+            expanded=True
+        ):
+
+            selection = result["selection"]
+
+            st.write("Selected Tables")
+
+            st.write(
+                selection["selected_tables"]
+            )
+
+            st.write("Selected Columns")
+
+            st.write(
+                selection["selected_columns"]
+            )
+
+            st.write("Selected Candidate Joins")
+
+            st.json(
+                selection["selected_joins"]
+            )
+
+            st.write("Selection Notes")
+
+            st.write(
+                selection["notes"]
+            )
+
+            st.write("Selected Schema")
+
+            st.code(
+                selection["selected_schema"]
+            )
+
+
+    if "generation" in result:
+
+        with st.expander(
+            "SQL Generator",
+            expanded=True
+        ):
+
+            st.write(
+                result["generation"]["explanation"]
+            )
+
+            st.code(
+                result["generation"]["sql"],
+                language="sql"
+            )
+
 
     if not result["answerable"]:
 
-        st.warning(result["explanation"])
+        st.warning(
+            result["explanation"]
+        )
 
     else:
 
-        sql = result["sql"]
+        st.header("5. Refiner Agent")
 
-        st.write("Generated SQL:")
+        refinement = result["refinement"]
+
+        if refinement["validated"]:
+
+            st.success(
+                refinement["validation_message"]
+            )
+
+        else:
+
+            st.error(
+                refinement["validation_message"]
+            )
+
+        st.write(
+            f"Correction attempts: {refinement['attempts']}"
+        )
+
+        if refinement["correction_history"]:
+
+            with st.expander("SQL Correction History"):
+
+                for item in refinement["correction_history"]:
+
+                    st.write(
+                        f"Attempt {item['attempt']}"
+                    )
+
+                    st.write(
+                        "Error:",
+                        item["error"]
+                    )
+
+                    st.code(
+                        item["corrected_sql"],
+                        language="sql"
+                    )
+
+                    st.write(
+                        item["explanation"]
+                    )
+
+
+        st.header("6. Final SQL Query")
 
         st.code(
-            sql,
+            result["sql"],
             language="sql"
         )
 
-        st.write("Explanation:")
+        st.write(
+            result["explanation"]
+        )
 
-        st.write(result["explanation"])
-        st.header("5. SQL Validation")
 
-        valid, message = validate_sql(sql)
+        if refinement["validated"]:
 
-        if valid:
+            st.header("7. Execute SQL")
 
-            st.success(message)           
             if st.button("Execute SQL"):
 
                 try:
 
-                    conn.execute(
-                        "PRAGMA query_only = ON"
+                    columns, rows = execute_readonly(
+                        conn,
+                        result["sql"],
+                        row_limit=100
                     )
-
-                    allowed_actions = {
-                        sqlite3.SQLITE_SELECT,
-                        sqlite3.SQLITE_READ,
-                        sqlite3.SQLITE_FUNCTION,
-                        getattr(
-                            sqlite3,
-                            "SQLITE_RECURSIVE",
-                            -1
-                        )
-                    }
-
-                    def authorizer(
-                        action,
-                        arg1,
-                        arg2,
-                        database,
-                        trigger
-                    ):
-
-                        if action in allowed_actions:
-                            return sqlite3.SQLITE_OK
-
-                        return sqlite3.SQLITE_DENY
-
-
-                    conn.set_authorizer(authorizer)
-
-                    cursor = conn.cursor()
-
-                    cursor.execute(sql)
-
-                    if cursor.description is None:
-
-                        raise ValueError(
-                            "No result set returned."
-                        )
-
-
-                    columns = [
-                        item[0]
-                        for item in cursor.description
-                    ]
-
-                    rows = cursor.fetchmany(100)
 
                     df = pd.DataFrame(
                         rows,
                         columns=columns
                     )
-                    st.header("6. Query Results")
+
+                    st.header("8. Query Results")
 
                     st.success(
                         "SQL executed successfully!"
@@ -187,18 +276,21 @@ if "result" in st.session_state:
                         df,
                         use_container_width=True
                     )
+
                     st.caption(
                         "Maximum 100 rows displayed."
                     )
+
                 except Exception as error:
+
                     st.error(
                         f"Execution failed: {error}"
                     )
-        else:
 
-            s\t.error(message)
+
 st.divider()
 
 st.caption(
-    "AgentSQL | Natural Language to SQL using Generative AI"
+    "AgentSQL | Multi-Agent Natural Language to SQL "
+    "using Generative AI"
 )
