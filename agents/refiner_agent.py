@@ -2,6 +2,7 @@
 import sqlite3
 
 from agents.llm_utils import call_llm_json
+
 from sql_validator import validate_sql
 
 
@@ -186,14 +187,9 @@ Correct the SQL query.
             REFINER_SCHEMA
         )
 
-        correction_history.append({
-            "attempt": attempt + 1,
-            "error": str(message),
-            "corrected_sql": correction["sql"],
-            "explanation": correction["explanation"]
-        })
+        corrected_sql = correction["sql"].strip()
 
-        if not correction["sql"].strip():
+        if not corrected_sql:
 
             return {
                 "validated": False,
@@ -206,7 +202,14 @@ Correct the SQL query.
                 "correction_history": correction_history
             }
 
-        current_sql = correction["sql"].strip()
+        correction_history.append({
+            "attempt": attempt + 1,
+            "error": str(message),
+            "corrected_sql": corrected_sql,
+            "explanation": correction["explanation"]
+        })
+
+        current_sql = corrected_sql
         explanation = correction["explanation"]
 
     return {

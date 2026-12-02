@@ -1,10 +1,18 @@
 
 import json
+import os
 import time
 import ollama
 
 
-MODEL_NAME = "qwen2.5-coder:3b"
+# Override with the OLLAMA_MODEL environment variable when a different
+# local model is installed (for example: $env:OLLAMA_MODEL = "llama3.2:1b").
+MODEL_NAME = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:3b")
+
+# Optional host override, useful when the default Ollama server has a broken
+# GPU backend (for example: $env:OLLAMA_HOST = "http://127.0.0.1:11436").
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST")
+CLIENT = ollama.Client(host=OLLAMA_HOST) if OLLAMA_HOST else ollama.Client()
 
 # Controlled generation settings
 GENERATION_OPTIONS = {
@@ -121,7 +129,7 @@ def call_llm_json(system_prompt, user_prompt, response_schema):
                     flush=True
                 )
 
-            response = ollama.chat(
+            response = CLIENT.chat(
                 model=MODEL_NAME,
                 messages=[
                     {

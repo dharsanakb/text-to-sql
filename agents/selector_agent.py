@@ -1,4 +1,3 @@
-
 import re
 from collections import deque
 
@@ -6,111 +5,50 @@ from agents.llm_utils import call_llm_json
 
 
 SELECTOR_PROMPT = """
-You are the Selector Agent in a multi-agent
+You are the Schema Selector Agent in a domain-independent
 Natural Language to SQL system.
 
-Your responsibility is to identify the database
-schema elements needed to answer the user's question.
-
 You receive:
-1. The original natural language question.
+1. The original user question.
 2. The Decomposer Agent's structured intent.
-3. The available database schema.
+3. The actual database schema.
 
-Identify:
+Your task is to identify the exact database elements
+needed to answer the question.
+
+SELECT:
 - Relevant tables.
 - Relevant columns.
+- Output attributes.
+- Measure columns.
+- Filter columns.
+- Grouping columns.
+- Sorting columns.
 - Required join relationships.
-- Columns needed for aggregation.
-- Columns needed for grouping and filtering.
-- Columns needed for sorting.
 
 IMPORTANT RULES:
 
-1. Use only tables and columns in the supplied schema.
-2. Return table names exactly as provided.
-3. Return columns using table.column format.
-4. Select only columns relevant to the question.
-5. Use required_output as the primary guide for output columns.
-6. Include additional columns required for filters,
-   grouping, aggregation and sorting.
-7. Use candidate joins only when listed in the schema.
-8. Never invent relationships.
-9. Do not generate SQL.
+1. Use ONLY tables and columns in the supplied schema.
+2. Preserve the exact spelling of table and column names.
+3. Search across ALL supplied tables.
+4. A requested measure may belong to a different table
+   from the requested output attribute.
+5. Include columns required for filters, grouping,
+   aggregation, sorting and joins.
+6. Use only explicitly listed candidate relationships.
+7. Never invent a foreign-key relationship.
+8. Do not generate SQL.
+9. Do not assume any particular business domain.
+10. Do not select unrelated tables or columns.
+11. If a requested attribute or measure is unavailable,
+    explain this in notes.
+12. For questions involving entities with or without
+    related records, identify the relevant tables and
+    listed relationship.
+13. Select every column only when complete records
+    are explicitly requested.
 
-AGGREGATION AND MEASURE SELECTION:
-
-1. Always examine the measures field in the
-   decomposed intent.
-
-2. A requested measure is equally important as
-   a requested output column.
-
-3. If the question asks for sales amount, identify
-   the actual column containing sales information.
-
-4. Search across ALL supplied tables for the
-   requested measure.
-
-5. Do not assume that the measure belongs to
-   the same table as the output attribute.
-
-6. For example, if the question requests customer
-   names based on sales amount:
-
-   - Identify the customer name column.
-   - Identify the actual sales amount column.
-   - Identify the customer key in both tables.
-   - Identify the candidate relationship connecting
-     the customer table and sales table.
-
-7. Include all necessary tables and columns.
-
-8. If the measure cannot be found, explain this
-   in notes. Never invent a measure column.
-
-9. For aggregation, include the actual numerical
-   column needed for SUM, AVG, MIN or MAX.
-
-10. Include columns required for grouping and
-    joining even when they are not displayed.
-
-IMPORTANT DISTINCTION:
-
-- "Show all customer names":
-  Select CustomerName only.
-
-- "Show customer IDs and names":
-  Select CustomerID and CustomerName.
-
-- "Show all customer records":
-  Select all columns.
-
-- "Show customer details":
-  Select all relevant customer columns.
-
-- "Count all customers":
-  Select the table and the column required for counting.
-
-Match semantic names to actual schema columns.
-
-Examples:
-- name -> CustomerName (when the entity is customer)
-- customer name -> CustomerName
-- customer ID -> CustomerID
-- segment -> Segment
-- sales amount -> TotalSalesAmount (if present)
-
-JOIN RULES:
-
-- Use only relationships provided in the schema.
-- Include both tables involved in a required join.
-- Include both join columns.
-- Never invent foreign-key relationships.
-- If no candidate relationship connects required
-  tables, explain this in notes.
-
-Return only the requested JSON structure.
+Return only the required JSON object.
 """
 
 
@@ -156,42 +94,54 @@ SELECTOR_SCHEMA = {
 }
 
 
-def normalize_column_name(column):
+def normalize_column_name(value):
     """
-    Normalize a column name for semantic comparison.
+    Normalize column names for semantic comparison.
 
     Examples:
-    CustomerName -> customer name
-    Customer_ID -> customer id
-    TotalSalesAmount -> total sales amount
+    EmployeeName -> employee name
+    employee_id -> employee id
+    TotalRevenue -> total revenue
     """
 
-    column = str(column).strip()
+    value = str(value).strip()
 
-    column = re.sub(
+    value = re.sub(
         r"\s*\([^)]*\)\s*$",
         "",
-        column
+        value
     )
 
-    column = re.sub(
+    value = re.sub(
         r"([a-z0-9])([A-Z])",
         r"\1 \2",
-        column
+        value
     )
 
-    column = column.replace("_", " ")
+    value = re.sub(
+        r"([A-Z])([A-Z][a-z])",
+        r"\1 \2",
+        value
+    )
 
-    column = re.sub(r"[^a-zA-Z0-9 ]", " ", column)
+    value = value.replace("_", " ")
 
-    column = re.sub(r"\s+", " ", column)
+    value = re.sub(
+        r"[^a-zA-Z0-9 ]",
+        " ",
+        value
+    )
 
-    return column.lower().strip()
+    return re.sub(
+        r"\s+",
+        " ",
+        value
+    ).lower().strip()
 
 
 def get_column_name(column):
     """
-    Extract actual column name without data type.
+    Remove datatype information from a schema column.
     """
 
     return re.sub(
@@ -203,11 +153,10 @@ def get_column_name(column):
 
 def parse_schema(schema):
     """
-    Extract tables and their column descriptions.
+    Extract tables and columns from the database schema.
     """
 
     tables = {}
-
     current_table = None
 
     for line in schema.splitlines():
@@ -216,11 +165,20 @@ def parse_schema(schema):
 
         if line.startswith("Table:"):
 
-            current_table = line.replace(
-                "Table:", ""
-            ).strip()
+            current_table = line.split(
+                ":",
+                1
+            )[1].strip()
 
-            tables[current_table] = []
+            if current_table:
+                tables[current_table] = []
+
+        elif (
+            line.startswith("Candidate Relationships:")
+            or line.startswith("Selected Candidate Relationships:")
+        ):
+
+            current_table = None
 
         elif line.startswith("-") and current_table:
 
@@ -232,19 +190,12 @@ def parse_schema(schema):
             ):
                 tables[current_table].append(column)
 
-        elif (
-            line.startswith("Candidate Relationships:")
-            or line.startswith("Selected Candidate Relationships:")
-        ):
-
-            current_table = None
-
     return tables
 
 
 def extract_candidate_joins(schema):
     """
-    Extract only explicitly supplied candidate relationships.
+    Extract relationships explicitly provided by database.py.
     """
 
     pattern = (
@@ -264,80 +215,16 @@ def extract_candidate_joins(schema):
     ]
 
 
-def match_required_columns(
-    columns,
-    required_output,
-    entities=None
-):
+def match_semantic_columns(columns, attributes):
     """
-    Match output attributes to actual schema columns.
-    """
-
-    entities = entities or []
-
-    entity_text = " ".join(
-        str(item).lower() for item in entities
-    )
-
-    requested = {
-        normalize_column_name(item)
-        for item in required_output
-    }
-
-    matched = []
-
-    for column in columns:
-
-        actual_name = get_column_name(column)
-
-        normalized = normalize_column_name(actual_name)
-
-        if normalized in requested:
-            matched.append(column)
-            continue
-
-        if "name" in requested:
-
-            if (
-                "customer" in entity_text
-                and normalized == "customer name"
-            ):
-                matched.append(column)
-                continue
-
-        if "id" in requested:
-
-            if (
-                "customer" in entity_text
-                and normalized == "customer id"
-            ):
-                matched.append(column)
-                continue
-
-        for item in requested:
-
-            if (
-                len(item.split()) > 1
-                and item in normalized
-            ):
-                matched.append(column)
-                break
-
-    return matched
-
-
-def match_measure_columns(columns, measures):
-    """
-    Match requested measures to actual numerical
-    measure columns.
-
-    Example:
-    sales_amount -> TotalSalesAmount
+    Match semantic attribute descriptions to actual columns.
     """
 
     requested = [
         normalize_column_name(item)
-        for item in measures
+        for item in attributes
+        if isinstance(item, str)
+        and normalize_column_name(item)
     ]
 
     matched = []
@@ -350,62 +237,27 @@ def match_measure_columns(columns, measures):
 
         actual_tokens = set(normalized.split())
 
-        for measure in requested:
-
-            requested_tokens = set(measure.split())
-
-            if not requested_tokens:
-                continue
-
-            # Exact match
-            if normalized == measure:
-                matched.append(column)
-                break
-
-            # Match when all requested measure words
-            # are present in the actual column name.
-            if requested_tokens.issubset(actual_tokens):
-                matched.append(column)
-                break
-
-    return matched
-
-
-def match_semantic_columns(columns, attributes):
-    """
-    Match grouping, filtering and sorting attributes
-    to actual schema columns.
-    """
-
-    requested = {
-        normalize_column_name(item)
-        for item in attributes
-        if isinstance(item, str)
-    }
-
-    matched = []
-
-    for column in columns:
-
-        actual_name = get_column_name(column)
-
-        normalized = normalize_column_name(actual_name)
-
         for item in requested:
 
-            if not item:
-                continue
+            requested_tokens = set(item.split())
 
             if normalized == item:
+
+                matched.append(column)
+                break
+
+            # A single word such as "name", "id" or "amount" should find
+            # CustomerName / OrderID / SalesAmount in any domain.
+            if requested_tokens.issubset(actual_tokens):
+
                 matched.append(column)
                 break
 
             if (
-                len(item.split()) > 1
-                and set(item.split()).issubset(
-                    set(normalized.split())
-                )
+                len(requested_tokens) > 1
+                and requested_tokens.issubset(actual_tokens)
             ):
+
                 matched.append(column)
                 break
 
@@ -414,12 +266,12 @@ def match_semantic_columns(columns, attributes):
 
 def is_full_record_request(question):
     """
-    Identify explicit requests for complete records.
+    Detect explicit requests for complete records.
     """
 
     question = question.lower()
 
-    full_record_terms = [
+    phrases = [
         "all records",
         "all details",
         "all information",
@@ -429,23 +281,28 @@ def is_full_record_request(question):
         "full records",
         "all columns",
         "all fields",
-        "customer details",
-        "customer records"
+        "entire dataset",
+        "everything about"
     ]
 
-    return any(
-        term in question
-        for term in full_record_terms
-    )
+    if any(phrase in question for phrase in phrases):
+        return True
+
+    # Domain-independent form: "all order details", "every field", etc.
+    return bool(re.search(
+        r"\b(all|full|complete|every)\b.{0,40}"
+        r"\b(details|records|columns|fields|information|data)\b",
+        question,
+    ))
 
 
-def find_join_path(start_table, target_table, candidate_joins):
+def find_join_path(
+    start_table,
+    target_table,
+    candidate_joins
+):
     """
-    Find a path between two tables using only
-    supplied candidate relationships.
-
-    Returns the relationships needed to connect
-    the two tables.
+    Find a path between tables using only supplied relationships.
     """
 
     if start_table == target_table:
@@ -455,17 +312,21 @@ def find_join_path(start_table, target_table, candidate_joins):
 
     for join in candidate_joins:
 
-        left_table, left_column, right_table, right_column = join
+        left_table, _, right_table, _ = join
 
-        graph.setdefault(left_table, []).append(
-            (right_table, join)
-        )
+        graph.setdefault(
+            left_table,
+            []
+        ).append((right_table, join))
 
-        graph.setdefault(right_table, []).append(
-            (left_table, join)
-        )
+        graph.setdefault(
+            right_table,
+            []
+        ).append((left_table, join))
 
-    queue = deque([(start_table, [])])
+    queue = deque([
+        (start_table, [])
+    ])
 
     visited = {start_table}
 
@@ -473,7 +334,10 @@ def find_join_path(start_table, target_table, candidate_joins):
 
         current, path = queue.popleft()
 
-        for neighbor, relationship in graph.get(current, []):
+        for neighbor, relationship in graph.get(
+            current,
+            []
+        ):
 
             if neighbor in visited:
                 continue
@@ -485,146 +349,64 @@ def find_join_path(start_table, target_table, candidate_joins):
 
             visited.add(neighbor)
 
-            queue.append((neighbor, new_path))
+            queue.append((
+                neighbor,
+                new_path
+            ))
 
     return None
 
-
-
-def detect_purchase_existence(question, intent):
-    """
-    Detect questions that ask whether a customer has related sales
-    records. Returns 'absent', 'present', or None.
-    """
-    q = " ".join(str(question).lower().replace("'", "").split())
-    intent_text = " ".join(
-        str(item).lower()
-        for field in ("filters", "notes", "sub_queries")
-        for item in (intent.get(field, []) if isinstance(intent.get(field, []), list)
-                     else [intent.get(field, "")])
-    )
-
-    purchase_terms = (
-        "purchase", "purchases", "purchased", "buy", "bought",
-        "sales", "sale", "orders", "order", "matching sales records"
-    )
-    if not any(term in q or term in intent_text for term in purchase_terms):
-        return None
-
-    negative_phrases = (
-        "not made", "not make", "never made", "never make",
-        "without", "no purchase", "no purchases", "no sales",
-        "no sale", "havent made", "hasnt made", "didnt make",
-        "have not made", "has not made", "have never",
-        "has never", "zero purchases", "zero sales",
-        "no matching sales records", "has no matching"
-    )
-    if any(phrase in q or phrase in intent_text for phrase in negative_phrases):
-        return "absent"
-
-    positive_phrases = (
-        "have made", "has made", "made purchases",
-        "made a purchase", "with purchases", "with purchase",
-        "with sales", "at least one purchase", "at least one sale",
-        "who purchased", "who bought", "at least one matching sales record"
-    )
-    if any(phrase in q or phrase in intent_text for phrase in positive_phrases):
-        return "present"
-
-    return None
-
-
-def find_customer_table(available_tables):
-    """Find the table that contains customer identifying columns."""
-    for table, columns in available_tables.items():
-        names = {
-            normalize_column_name(get_column_name(column))
-            for column in columns
-        }
-        if "customer id" in names and (
-            "customer name" in names or "name" in names
-        ):
-            return table
-    return None
-
-
-def find_related_sales_table(customer_table, candidate_joins, available_tables):
-    """
-    Find a table connected to the customer table by an explicitly
-    supplied candidate relationship. No relationship is invented.
-    """
-    related = []
-    for left_table, left_column, right_table, right_column in candidate_joins:
-        if left_table == customer_table:
-            other = right_table
-        elif right_table == customer_table:
-            other = left_table
-        else:
-            continue
-
-        if other not in available_tables:
-            continue
-
-        table_hint = any(
-            word in other.lower()
-            for word in ("sale", "sales", "order", "purchase", "transaction")
-        )
-        related.append((0 if table_hint else 1, other,
-                        (left_table, get_column_name(left_column),
-                         right_table, get_column_name(right_column))))
-
-    if not related:
-        return None, None
-
-    related.sort(key=lambda item: (item[0], item[1]))
-    _, table, relationship = related[0]
-    return table, relationship
 
 def select_schema(question, intent, schema):
+    """
+    Select relevant database tables, columns and joins.
+
+    Function signature is kept compatible with the pipeline.
+    """
 
     available_tables = parse_schema(schema)
 
     if not available_tables:
         raise ValueError(
-            "No tables could be identified in the database schema."
+            "No tables were found in the database schema."
         )
 
     candidate_joins = extract_candidate_joins(schema)
 
-    # --------------------------------------------------
-    # 1. Get LLM selection
-    # --------------------------------------------------
-
     prompt = f"""
-ORIGINAL QUESTION:
+ORIGINAL USER QUESTION:
+
 {question}
 
-DECOMPOSED INTENT:
+
+DECOMPOSED QUERY INTENT:
+
 {intent}
 
-DATABASE SCHEMA:
+
+AVAILABLE DATABASE SCHEMA:
+
 {schema}
 
-SELECTOR INSTRUCTIONS:
 
-1. Identify the relevant tables.
-2. Select exact columns required.
-3. Return columns in table.column format.
-4. Match required_output to actual schema columns.
-5. Identify all requested measures across ALL tables.
-6. Include columns needed for filters, grouping,
-   aggregation and sorting.
-7. Do not select only the entity table when a
-   measure belongs to another table.
-8. Identify candidate relationships connecting
-   the selected tables.
-9. Select all columns only when complete records
-   or all details are explicitly requested.
-10. Use only supplied candidate relationships.
-11. Never invent table names or columns.
-12. Explain missing measures or relationships in notes.
+TASK:
 
-Return the required JSON object.
+Identify the tables, columns and relationships needed
+to answer the original question.
+
+Search every table for the requested attributes and measures.
+
+Include columns required for:
+- Output
+- Filtering
+- Aggregation
+- Grouping
+- Sorting
+- Joining
+
+Use only relationships listed in the schema.
+
+Return only the required JSON object.
 """
 
     result = call_llm_json(
@@ -644,7 +426,7 @@ Return the required JSON object.
         notes = ""
 
     # --------------------------------------------------
-    # 2. Validate LLM-selected tables
+    # 1. Validate selected tables
     # --------------------------------------------------
 
     selected_tables = []
@@ -656,21 +438,32 @@ Return the required JSON object.
             and table in available_tables
             and table not in selected_tables
         ):
+
             selected_tables.append(table)
 
     # --------------------------------------------------
-    # 3. Extract intent attributes
+    # 2. Read decomposed intent
     # --------------------------------------------------
 
-    required_output = intent.get("required_output", [])
+    required_output = intent.get(
+        "required_output",
+        []
+    )
 
-    measures = intent.get("measures", [])
+    measures = intent.get(
+        "measures",
+        []
+    )
 
-    grouping = intent.get("grouping", [])
+    grouping = intent.get(
+        "grouping",
+        []
+    )
 
-    filters = intent.get("filters", [])
-
-    entities = intent.get("entities", [])
+    filters = intent.get(
+        "filters",
+        []
+    )
 
     if not isinstance(required_output, list):
         required_output = []
@@ -685,138 +478,103 @@ Return the required JSON object.
         filters = []
 
     # --------------------------------------------------
-    # 4. Detect relationship-existence questions
+    # 3. Identify filter attributes
     # --------------------------------------------------
 
-    existence_type = detect_purchase_existence(question, intent)
-    existence_customer_table = None
-    existence_related_table = None
-    existence_relationship = None
+    filter_attributes = []
 
-    if existence_type:
-        existence_customer_table = find_customer_table(available_tables)
+    for condition in filters:
 
-        if existence_customer_table:
-            (
-                existence_related_table,
-                existence_relationship
-            ) = find_related_sales_table(
-                existence_customer_table,
-                candidate_joins,
-                available_tables
+        if not isinstance(condition, str):
+            continue
+
+        match = re.match(
+            r"\s*([A-Za-z_][A-Za-z0-9_ ]*?)"
+            r"\s*(?:=|!=|>=|<=|>|<|\bLIKE\b|\bIN\b)",
+            condition,
+            flags=re.IGNORECASE
+        )
+
+        if match:
+            filter_attributes.append(
+                match.group(1).strip()
             )
 
-            if existence_customer_table not in selected_tables:
-                selected_tables.append(existence_customer_table)
-
-            if (
-                existence_related_table
-                and existence_related_table not in selected_tables
-            ):
-                selected_tables.append(existence_related_table)
-
-            # These questions return customer records, not sales records.
-            if not required_output or any(
-                str(item).strip().lower() in {"all columns", "all fields"}
-                for item in required_output
-            ):
-                required_output = ["customer ID", "customer name"]
-
-            if existence_relationship is None:
-                notes += (
-                    " | Could not find an explicitly supplied candidate "
-                    "relationship from the customer table to a related "
-                    "sales/transaction table. No join was invented."
-                )
-            else:
-                notes += (
-                    " | Relationship-existence condition detected: "
-                    f"{existence_type}. Use the selected relationship to "
-                    "test for matching sales records."
-                )
-
     # --------------------------------------------------
-    # 5. Identify output and measure tables
+    # 4. Match requested attributes across all tables
     # --------------------------------------------------
 
     output_tables = []
-
     measure_tables = []
 
     output_matches = {}
-
     measure_matches = {}
 
     for table, columns in available_tables.items():
 
-        matched_output = match_required_columns(
+        output_columns = match_semantic_columns(
             columns,
-            required_output,
-            entities
+            required_output
         )
 
-        matched_measures = match_measure_columns(
+        measure_columns = match_semantic_columns(
             columns,
             measures
         )
 
-        if matched_output:
+        if output_columns:
 
             output_tables.append(table)
 
-            output_matches[table] = matched_output
+            output_matches[table] = output_columns
 
-        if matched_measures:
+        if measure_columns:
 
             measure_tables.append(table)
 
-            measure_matches[table] = matched_measures
+            measure_matches[table] = measure_columns
 
-    # Add missing output tables
-    for table in output_tables:
+    # --------------------------------------------------
+    # 5. Add relevant tables
+    # --------------------------------------------------
+
+    for table in output_tables + measure_tables:
 
         if table not in selected_tables:
             selected_tables.append(table)
 
-    # Add missing measure tables
-    for table in measure_tables:
+    # Keep LLM-selected tables for filter-only and
+    # relationship-based questions.
 
-        if table not in selected_tables:
-            selected_tables.append(table)
+    if not selected_tables:
 
-    # --------------------------------------------------
-    # 5. Identify additional grouping and filter columns
-    # --------------------------------------------------
-
-    extra_attributes = list(grouping)
-
-    for filter_condition in filters:
-
-        if isinstance(filter_condition, str):
-
-            # Extract the attribute before the operator
-            match = re.match(
-                r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|!=|>=|<=|>|<|LIKE|IN)",
-                filter_condition,
-                flags=re.IGNORECASE
-            )
-
-            if match:
-                extra_attributes.append(match.group(1))
+        notes += (
+            " No matching tables were confidently identified "
+            "from the requested output attributes or measures."
+        )
 
     # --------------------------------------------------
-    # 6. Recover required columns
+    # 6. Handle complete-record requests
+    # --------------------------------------------------
+
+    if is_full_record_request(question):
+
+        if not selected_tables and len(available_tables) == 1:
+
+            selected_tables = list(available_tables.keys())
+
+    # --------------------------------------------------
+    # 7. Validate LLM-selected columns
     # --------------------------------------------------
 
     selected_columns = []
 
-    # Preserve valid LLM-selected columns
-    for column in result.get("selected_columns", []):
+    for item in result.get("selected_columns", []):
 
-        if not isinstance(column, str) or "." not in column:
+        if not isinstance(item, str) or "." not in item:
             continue
 
-        table, column_name = column.rsplit(".", 1)
+        table, column = item.rsplit(".", 1)
 
         if table not in selected_tables:
             continue
@@ -824,13 +582,15 @@ Return the required JSON object.
         if table not in available_tables:
             continue
 
-        requested_name = normalize_column_name(column_name)
+        normalized = normalize_column_name(column)
 
         for available_column in available_tables[table]:
 
-            actual_name = get_column_name(available_column)
+            actual_name = get_column_name(
+                available_column
+            )
 
-            if normalize_column_name(actual_name) == requested_name:
+            if normalize_column_name(actual_name) == normalized:
 
                 full_name = f"{table}.{actual_name}"
 
@@ -839,7 +599,17 @@ Return the required JSON object.
 
                 break
 
-    # Recover output, measures, grouping and filter columns
+    # --------------------------------------------------
+    # 8. Add columns required by the decomposed intent
+    # --------------------------------------------------
+
+    requested_attributes = (
+        required_output
+        + measures
+        + grouping
+        + filter_attributes
+    )
+
     for table in selected_tables:
 
         columns = available_tables[table]
@@ -847,24 +617,9 @@ Return the required JSON object.
         chosen_columns = []
 
         chosen_columns.extend(
-            match_required_columns(
-                columns,
-                required_output,
-                entities
-            )
-        )
-
-        chosen_columns.extend(
-            match_measure_columns(
-                columns,
-                measures
-            )
-        )
-
-        chosen_columns.extend(
             match_semantic_columns(
                 columns,
-                extra_attributes
+                requested_attributes
             )
         )
 
@@ -881,35 +636,33 @@ Return the required JSON object.
                 selected_columns.append(full_name)
 
     # --------------------------------------------------
-    # 7. Find required join paths
+    # 9. Identify required joins
     # --------------------------------------------------
 
     required_joins = []
 
-    # Existence/absence queries require the customer-to-sales relationship
-    # even though no sales measure is being aggregated.
-    if existence_relationship:
-        required_joins.append(existence_relationship)
+    relevant_tables = list(dict.fromkeys(
+        output_tables + measure_tables
+    ))
 
-    # Connect output tables with measure tables
-    for output_table in output_tables:
+    for index, source_table in enumerate(relevant_tables):
 
-        for measure_table in measure_tables:
+        for target_table in relevant_tables[index + 1:]:
 
-            if output_table == measure_table:
+            if source_table == target_table:
                 continue
 
             path = find_join_path(
-                output_table,
-                measure_table,
+                source_table,
+                target_table,
                 candidate_joins
             )
 
             if path is None:
 
                 notes += (
-                    f" | No candidate join path found between "
-                    f"{output_table} and {measure_table}."
+                    f" No listed relationship connects "
+                    f"{source_table} and {target_table}."
                 )
 
                 continue
@@ -920,20 +673,21 @@ Return the required JSON object.
                     required_joins.append(relationship)
 
     # --------------------------------------------------
-    # 8. Validate LLM-selected joins
+    # 10. Accept only valid LLM-proposed joins
     # --------------------------------------------------
 
-    selected_joins = []
+    normalized_candidates = []
 
-    normalized_candidates = [
-        (
-            t1,
-            get_column_name(c1),
-            t2,
-            get_column_name(c2)
-        )
-        for t1, c1, t2, c2 in candidate_joins
-    ]
+    for join in candidate_joins:
+
+        left_table, left_column, right_table, right_column = join
+
+        normalized_candidates.append((
+            left_table,
+            get_column_name(left_column),
+            right_table,
+            get_column_name(right_column)
+        ))
 
     all_joins = list(required_joins)
 
@@ -942,49 +696,44 @@ Return the required JSON object.
         if not isinstance(join, dict):
             continue
 
-        left_table = join.get("left_table", "")
-
-        left_column = get_column_name(
-            join.get("left_column", "")
-        )
-
-        right_table = join.get("right_table", "")
-
-        right_column = get_column_name(
-            join.get("right_column", "")
-        )
-
         candidate = (
-            left_table,
-            left_column,
-            right_table,
-            right_column
+            join.get("left_table", ""),
+            get_column_name(join.get("left_column", "")),
+            join.get("right_table", ""),
+            get_column_name(join.get("right_column", ""))
         )
 
         reverse = (
-            right_table,
-            right_column,
-            left_table,
-            left_column
+            candidate[2],
+            candidate[3],
+            candidate[0],
+            candidate[1]
         )
 
         if (
-            left_table in selected_tables
-            and right_table in selected_tables
-            and (
-                candidate in normalized_candidates
-                or reverse in normalized_candidates
-            )
-            and candidate not in all_joins
-            and reverse not in all_joins
+            candidate in normalized_candidates
+            or reverse in normalized_candidates
         ):
 
-            all_joins.append(candidate)
+            if (
+                candidate not in all_joins
+                and reverse not in all_joins
+            ):
 
-    # Validate joins and include join columns
-    for join in all_joins:
+                all_joins.append(candidate)
 
-        left_table, left_column, right_table, right_column = join
+    # --------------------------------------------------
+    # 11. Validate final joins and include join columns
+    # --------------------------------------------------
+
+    selected_joins = []
+
+    for (
+        left_table,
+        left_column,
+        right_table,
+        right_column
+    ) in all_joins:
 
         if (
             left_table not in selected_tables
@@ -1005,15 +754,12 @@ Return the required JSON object.
         if not left_exists or not right_exists:
             continue
 
-        validated_join = {
+        selected_joins.append({
             "left_table": left_table,
             "left_column": left_column,
             "right_table": right_table,
             "right_column": right_column
-        }
-
-        if validated_join not in selected_joins:
-            selected_joins.append(validated_join)
+        })
 
         for table, column in [
             (left_table, left_column),
@@ -1026,19 +772,19 @@ Return the required JSON object.
                 selected_columns.append(full_name)
 
     # --------------------------------------------------
-    # 9. Report missing measures
+    # 12. Report missing measures
     # --------------------------------------------------
 
     if measures and not measure_tables:
 
         notes += (
-            " | Requested measure could not be matched "
-            "to any column in the supplied database schema: "
-            + ", ".join(str(item) for item in measures)
+            " Requested measure could not be matched to "
+            "a column in the supplied schema: "
+            + ", ".join(map(str, measures))
         )
 
     # --------------------------------------------------
-    # 10. Build selected schema
+    # 13. Build selected schema for SQL Generator
     # --------------------------------------------------
 
     selected_schema_parts = []
@@ -1067,14 +813,18 @@ Return the required JSON object.
         "Selected Candidate Relationships:"
     )
 
-    for join in selected_joins:
+    if selected_joins:
 
-        selected_schema_parts.append(
-            f"- {join['left_table']}.{join['left_column']} = "
-            f"{join['right_table']}.{join['right_column']}"
-        )
+        for join in selected_joins:
 
-    if not selected_joins:
+            selected_schema_parts.append(
+                f"- {join['left_table']}."
+                f"{join['left_column']} = "
+                f"{join['right_table']}."
+                f"{join['right_column']}"
+            )
+
+    else:
 
         selected_schema_parts.append(
             "- No candidate join selected."
@@ -1083,6 +833,10 @@ Return the required JSON object.
     selected_schema = "\n".join(
         selected_schema_parts
     )
+
+    # --------------------------------------------------
+    # 14. Return result
+    # --------------------------------------------------
 
     return {
         "selected_tables": selected_tables,
