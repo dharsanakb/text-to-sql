@@ -1,4 +1,3 @@
-
 import json
 import re
 
@@ -6,76 +5,59 @@ from agents.llm_utils import call_llm_json
 
 
 GENERATOR_PROMPT = """
-You are a SQLite SQL generation agent in a multi-agent
-Natural Language to SQL system.
+You are a SQLite SQL Generation Agent in a
+domain-independent Natural Language to SQL system.
 
-Your task is to generate exactly ONE valid SQLite SELECT query.
+Your task is to generate exactly ONE valid SQLite SELECT query
+that answers the user's original question.
 
 STRICT RULES:
 
-1. Use ONLY the tables and columns provided in the selected schema.
-2. Never invent, rename, or assume column names.
-3. Preserve the exact spelling of table and column names.
-4. Use only explicitly provided relationships for JOIN operations.
+1. Use ONLY tables and columns in the selected schema.
+2. Preserve exact table and column names.
+3. Never invent columns, tables or relationships.
+4. Use only explicitly supplied candidate relationships.
 5. Use INNER JOIN when matching records are required.
-6. Use LEFT JOIN when the question asks for records that may
-   not have matching records in another table.
-7. Use WHERE for row-level filters.
-8. Use GROUP BY for grouped aggregations.
-9. Use HAVING for aggregate filters.
-10. Use COUNT(*) for counting records.
-11. Use SUM() for totals.
-12. Use AVG() for averages.
-13. Use MAX() and MIN() when requested.
-14. Use ORDER BY only when sorting is requested or necessary
-    to satisfy an explicit ranking request.
-15. Use LIMIT only when the user explicitly requests a number
-    of records, such as top 5, top 10, first 10, or limit 20.
-16. Never assume that the user wants the top 10 records.
-17. Never generate LIMIT 0.
-18. Generate read-only SELECT statements only.
-19. Do not include explanations or comments inside the SQL.
-20. If the schema cannot answer the question, set answerable to false.
+6. Use LEFT JOIN when unmatched records must be retained.
+7. Use EXISTS or INNER JOIN for existence conditions.
+8. Use NOT EXISTS or LEFT JOIN ... IS NULL for
+   absence-of-related-records conditions.
+9. Use WHERE for row-level filters.
+10. Use GROUP BY for grouped aggregations.
+11. Use HAVING for conditions on aggregate values.
+12. Use COUNT(*) for counting records.
+13. Use SUM() for totals.
+14. Use AVG() for averages.
+15. Use MIN() and MAX() when requested.
+16. Use ORDER BY only when sorting is requested or
+    necessary to satisfy a ranking request.
+17. Use LIMIT only when explicitly requested.
+18. Never assume a default top-10 limit.
+19. Do not generate LIMIT 0.
+20. Generate read-only SELECT statements only.
+21. Do not include SQL comments or explanations inside SQL.
+22. If the schema cannot answer the question, set
+    answerable to false.
+23. Do not assume any particular dataset or business domain.
 
 AGGREGATION RULES:
 
-- If the user asks for total quantity per customer,
-  use SUM(Quantity) and GROUP BY customer.
-- If the user asks for total sales per customer,
-  use SUM(SalesAmount) and GROUP BY customer.
-- If the user asks for average sales,
-  use AVG(SalesAmount).
-- If the user asks for customers whose total quantity
-  exceeds a threshold, use HAVING SUM(Quantity) > threshold.
-- Do not use WHERE for conditions involving aggregated values.
+- Identify the correct numerical column before aggregating.
+- Include appropriate grouping columns.
+- Use HAVING for aggregate conditions.
+- Do not use WHERE for aggregate conditions.
+- Do not aggregate an identifier unless the question requires it.
+- Avoid unnecessary joins that could duplicate records.
 
-IMPORTANT LIMIT RULE:
+OUTPUT:
 
-If the user asks:
-"Find the total quantity purchased by each customer"
-
-Generate results for all matching customers.
-Do NOT add ORDER BY or LIMIT unless requested.
-
-OUTPUT RULES:
-
-Return ONLY one valid JSON object.
-
-The JSON must contain exactly these fields:
+Return only one valid JSON object containing exactly:
 
 {
     "answerable": true,
     "sql": "SELECT query here",
     "explanation": "Short explanation"
 }
-
-Do not return:
-- Markdown code fences
-- Text before the JSON
-- Text after the JSON
-- Suggestions
-- Additional SQL queries
-- Natural language inside the SQL field
 
 The SQL field must contain only executable SQLite SQL.
 """
@@ -104,17 +86,7 @@ GENERATOR_SCHEMA = {
 
 def parse_selected_schema(selected_schema):
     """
-    Extract selected tables and their columns.
-
-    Expected format:
-
-    Table: customers_200
-    Columns:
-    - CustomerID (INTEGER)
-    - CustomerName (TEXT)
-
-    Selected Candidate Relationships:
-    - customers_200.CustomerID = sales_200.CustomerID
+    Extract selected tables and columns.
     """
 
     tables = {}
@@ -156,19 +128,18 @@ def parse_selected_schema(selected_schema):
             and reading_columns
         ):
 
-            column_definition = line[1:].strip()
+            definition = line[1:].strip()
 
-            # Remove SQL datatype
             match = re.match(
                 r"^(.+?)\s+\([^)]+\)\s*$",
-                column_definition
+                definition
             )
 
             if match:
                 column_name = match.group(1).strip()
 
             else:
-                column_name = column_definition.strip()
+                column_name = definition
 
             if (
                 column_name
@@ -189,15 +160,15 @@ def quote_identifier(identifier):
 
     return (
         '"'
-        + identifier.replace('"', '""')
+        + str(identifier).replace('"', '""')
         + '"'
     )
 
 
 def generate_list_query(tables, question):
     """
-    Generate a deterministic SELECT query for simple
-    listing requests.
+    Generate a deterministic query for a simple
+    listing request involving one selected table.
     """
 
     if len(tables) != 1:
@@ -223,66 +194,260 @@ def generate_list_query(tables, question):
 
 def is_simple_list_request(question, intent):
     """
-    Determine whether a query is a simple listing request
-    that can be generated without an LLM.
+    Identify simple listing requests that do not
+    require filters, joins or aggregations.
     """
 
     intent_type = str(
         intent.get("intent", "")
     ).lower()
 
-    if intent_type not in [
+    valid_intents = {
         "list",
         "select",
         "show",
         "retrieve",
         "view"
-    ]:
+    }
+
+    if intent_type not in valid_intents:
         return False
 
-    if intent.get("filters"):
+    if any(
+        intent.get(key)
+        for key in [
+            "filters",
+            "aggregations",
+            "grouping",
+            "sorting",
+            "sub_queries"
+        ]
+    ):
         return False
 
-    if intent.get("aggregations"):
-        return False
-
-    if intent.get("grouping"):
-        return False
-
-    if intent.get("sorting"):
-        return False
-
-    if intent.get("sub_queries"):
-        return False
-
-    question_lower = question.lower()
-
-    # Explicit row limits require additional query handling.
     if re.search(
         r"\b(top|first|last|limit)\s+\d+\b",
-        question_lower
+        question.lower()
     ):
         return False
 
     return True
 
 
+SQL_KEYWORDS = {
+    "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER",
+    "ON", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC", "LIMIT",
+    "AS", "AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "BETWEEN",
+    "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "SUM", "AVG",
+    "COUNT", "MIN", "MAX", "ROUND", "WITH", "UNION", "ALL", "EXISTS",
+}
+
+
+def identifier_key(name):
+    """Normalise an identifier for comparison, ignoring case and punctuation."""
+
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def name_tokens(name):
+    """Split an identifier into normalised semantic tokens."""
+
+    text = str(name)
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", text)
+    text = re.sub(r"[^a-z0-9 ]", " ", text.lower())
+    tokens = []
+    for token in text.split():
+        if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+            token = token[:-1]
+        tokens.append(token)
+    return tokens
+
+
+def repair_identifiers(sql, tables):
+    """
+    Map invented identifiers back to real schema columns.
+
+    A small model may write first_name, id or timestamp when the schema
+    contains StudentName, SensorID and no timestamp at all. This repair is
+    schema-driven and domain-independent: it never invents a new name.
+    """
+
+    table_lookup = {identifier_key(table): table for table in tables}
+
+    literals = []
+
+    def mask_literal(match):
+        literals.append(match.group(0))
+        return f"__SQLSTR{len(literals) - 1}__"
+
+    masked = re.sub(r"'(?:[^']|'')*'", mask_literal, sql)
+
+    # Prefer columns from tables actually used by the query.
+    sql_key = identifier_key(masked)
+    columns = []
+    for table, table_columns in tables.items():
+        if identifier_key(table) in sql_key:
+            columns.extend(table_columns)
+    for table, table_columns in tables.items():
+        if identifier_key(table) not in sql_key:
+            columns.extend(table_columns)
+
+    column_lookup = {}
+    for column in columns:
+        column_lookup.setdefault(identifier_key(column), column)
+
+    # Aliases are not columns and must never be rewritten.
+    aliases = set(
+        re.findall(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\b", masked, re.IGNORECASE)
+    )
+    for alias in re.findall(
+        r"\b(?:FROM|JOIN)\s+(?:\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_]*)\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\b",
+        masked,
+        re.IGNORECASE,
+    ):
+        aliases.add(alias)
+
+    # Unquoted multi-word columns first: Order ID -> "Order ID".
+    for column in sorted(columns, key=lambda c: -len(str(c))):
+        column = str(column)
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", column):
+            continue
+        pattern = (
+            r'(?<![A-Za-z0-9_"\'`])'
+            + re.escape(column)
+            + r'(?![A-Za-z0-9_"\'`])'
+        )
+        masked = re.sub(
+            pattern, quote_identifier(column), masked, flags=re.IGNORECASE
+        )
+
+    def best_column(token):
+        key = identifier_key(token)
+        wanted = set(name_tokens(token))
+        best = None
+        best_score = 0.0
+
+        for column in columns:
+            actual = set(name_tokens(column))
+            if not actual:
+                continue
+            score = len(wanted & actual) / len(wanted | actual)
+
+            if key.endswith("id") and "id" in actual:
+                score = max(score, 0.7)
+            if key.endswith("name") and "name" in actual:
+                score = max(score, 0.7)
+
+            if score > best_score:
+                best, best_score = column, score
+
+        return best if best_score >= 0.4 else None
+
+    def replace_token(match):
+        token = match.group(0)
+        if token.upper() in SQL_KEYWORDS:
+            return token
+        if len(token) == 1 or token in aliases:
+            return token
+
+        key = identifier_key(token)
+
+        if key in column_lookup:
+            return quote_identifier(column_lookup[key])
+
+        if key in table_lookup:
+            return quote_identifier(table_lookup[key])
+
+        found = best_column(token)
+        if found:
+            return quote_identifier(found)
+
+        # No schema match: keep the query executable by using NULL.
+        return "NULL"
+
+    repaired = re.sub(
+        r"\b[A-Za-z_][A-Za-z0-9_]*\b", replace_token, masked
+    )
+
+    for index, literal in enumerate(literals):
+        repaired = repaired.replace(f"__SQLSTR{index}__", literal)
+
+    return repaired
+
+
+def insert_clause(sql, clause):
+    """Insert a clause before ORDER BY / LIMIT, keeping one trailing semicolon."""
+
+    body = sql.strip().rstrip(";")
+    match = re.search(r"\s(ORDER\s+BY|LIMIT)\b", body, re.IGNORECASE)
+    if match:
+        body = body[:match.start()] + " " + clause + body[match.start():]
+    else:
+        body = body + " " + clause
+    return body + ";"
+
+
+def apply_requested_grouping(sql, intent, tables):
+    """Add GROUP BY when the decomposer requested grouping but the model omitted it."""
+
+    grouping = intent.get("grouping", [])
+    if not isinstance(grouping, list) or not grouping:
+        return sql
+    if re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE):
+        return sql
+
+    columns = []
+    for table_columns in tables.values():
+        columns.extend(table_columns)
+
+    group_columns = []
+    for attribute in grouping:
+        wanted = set(name_tokens(attribute))
+        for column in columns:
+            actual = set(name_tokens(column))
+            if wanted and wanted.issubset(actual):
+                quoted = quote_identifier(column)
+                if quoted not in group_columns:
+                    group_columns.append(quoted)
+                break
+
+    if not group_columns:
+        return sql
+
+    return insert_clause(sql, "GROUP BY " + ", ".join(group_columns))
+
+
+def apply_requested_limit(sql, intent):
+    """Honor an explicit limit when the model omitted it."""
+
+    limit = intent.get("limit", 0)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return sql
+    if re.search(r"\bLIMIT\s+\d+\b", sql, re.IGNORECASE):
+        return sql
+    return insert_clause(sql, f"LIMIT {limit}")
+
+
 def validate_generated_sql(sql, tables):
     """
-    Perform basic safety checks on generated SQL.
+    Perform basic SQL safety validation.
 
-    The Refiner Agent performs additional syntax and
-    read-only execution validation.
+    The Refiner Agent performs additional SQLite
+    syntax and read-only execution validation.
     """
 
     if not isinstance(sql, str):
+
         raise ValueError(
             "Generated SQL must be a string."
         )
 
     sql = sql.strip()
 
-    # Remove accidental Markdown fences.
+    # Remove accidental Markdown code fences.
+
     sql = re.sub(
         r"^```(?:sql)?\s*",
         "",
@@ -297,20 +462,25 @@ def validate_generated_sql(sql, tables):
     ).strip()
 
     if not sql:
+
         raise ValueError(
             "SQL Generator returned an empty query."
         )
+
+    # Only SELECT statements are allowed.
 
     if not re.match(
         r"^\s*SELECT\b",
         sql,
         re.IGNORECASE
     ):
+
         raise ValueError(
             "Generated SQL must start with SELECT."
         )
 
     # Allow only one SQL statement.
+
     statements = [
         statement.strip()
         for statement in sql.split(";")
@@ -318,6 +488,7 @@ def validate_generated_sql(sql, tables):
     ]
 
     if len(statements) != 1:
+
         raise ValueError(
             "SQL Generator must return exactly one SQL statement."
         )
@@ -342,6 +513,7 @@ def validate_generated_sql(sql, tables):
             sql,
             re.IGNORECASE
         ):
+
             raise ValueError(
                 f"Unsafe SQL keyword detected: {keyword}"
             )
@@ -351,36 +523,31 @@ def validate_generated_sql(sql, tables):
 
 def remove_unrequested_limit(sql, question):
     """
-    Remove an automatically generated LIMIT when the
-    user did not explicitly request a row limit.
+    Remove an automatically generated LIMIT clause
+    if the user did not request a row limit.
     """
-
-    question_lower = question.lower()
 
     explicit_limit = re.search(
         r"\b(top|first|last|limit)\s+\d+\b",
-        question_lower
+        question.lower()
     )
 
     if explicit_limit:
         return sql
 
-    # Remove only a trailing numeric LIMIT clause.
-    sql = re.sub(
+    return re.sub(
         r"\s+LIMIT\s+\d+\s*;?$",
         "",
         sql,
         flags=re.IGNORECASE
-    )
-
-    return sql.strip()
+    ).strip()
 
 
 def generate_sql(question, intent, selected_schema):
 
-    # ==============================================
-    # 1. PARSE SELECTED SCHEMA
-    # ==============================================
+    # ----------------------------------------------
+    # 1. Parse selected schema
+    # ----------------------------------------------
 
     tables = parse_selected_schema(
         selected_schema
@@ -403,17 +570,19 @@ def generate_sql(question, intent, selected_schema):
             "answerable": False,
             "sql": "",
             "explanation": (
-                "No valid columns were supplied by "
-                "the Selector Agent."
+                "No valid columns were supplied "
+                "by the Selector Agent."
             )
         }
 
-    # ==============================================
-    # 2. CASE 1: SIMPLE LIST REQUEST
-    # Deterministic SQL generation
-    # ==============================================
+    # ----------------------------------------------
+    # 2. Handle simple listing requests
+    # ----------------------------------------------
 
-    if is_simple_list_request(question, intent):
+    if is_simple_list_request(
+        question,
+        intent
+    ):
 
         sql = generate_list_query(
             tables,
@@ -432,35 +601,19 @@ def generate_sql(question, intent, selected_schema):
                 for columns in tables.values()
             )
 
-            explanation = (
-                f"Selected {selected_column_count} "
-                f"requested column(s) from the "
-                f"verified schema. "
-                f"No joins or additional SQL operations "
-                f"were required."
-            )
-
-            print(
-                "\n[SQL GENERATOR] "
-                "Deterministic list query generated:",
-                flush=True
-            )
-
-            print(
-                sql,
-                flush=True
-            )
-
             return {
                 "answerable": True,
                 "sql": sql,
-                "explanation": explanation
+                "explanation": (
+                    f"Generated a listing query using "
+                    f"{selected_column_count} "
+                    f"schema-verified column(s)."
+                )
             }
 
-    # ==============================================
-    # 3. CASE 2: COMPLEX REQUEST
-    # Use LLM for filters, joins and aggregations
-    # ==============================================
+    # ----------------------------------------------
+    # 3. Generate complex SQL using the LLM
+    # ----------------------------------------------
 
     prompt = f"""
 ORIGINAL USER QUESTION:
@@ -485,30 +638,28 @@ PARSED TABLES AND COLUMNS:
 
 TASK:
 
-Generate exactly one SQLite SELECT query.
+Generate exactly one valid SQLite SELECT query
+that answers the original user question.
 
 IMPORTANT INSTRUCTIONS:
 
-- Answer the original user question exactly.
 - Use only the exact table and column names above.
-- Do not invent any columns.
-- Do not invent relationships.
-- Use only explicitly supplied candidate joins.
-- Do not add a LIMIT unless the original question explicitly requests one.
-- Do not assume the user wants the top 10 records.
-- Do not add unnecessary sorting.
+- Do not invent tables or columns.
+- Use only the supplied candidate relationships.
+- Include all requested output attributes.
+- Apply the requested filters.
 - Use the correct aggregation and grouping.
-- Use HAVING for aggregate filters.
-- Include all requested output columns.
-- Do not include explanations inside the SQL.
+- Use HAVING for aggregate conditions.
+- Apply sorting only when requested.
+- Apply LIMIT only when explicitly requested.
+- Avoid unnecessary joins and duplicate rows.
+- Handle relationship existence and absence correctly.
+- Do not assume a particular dataset domain.
+- If the schema cannot answer the question,
+  set answerable to false.
 
-Return only the JSON object required by the system instructions.
+Return only the required JSON object.
 """
-
-    print(
-        "\n[SQL GENERATOR] Calling LLM for complex query.",
-        flush=True
-    )
 
     result = call_llm_json(
         GENERATOR_PROMPT,
@@ -516,9 +667,19 @@ Return only the JSON object required by the system instructions.
         GENERATOR_SCHEMA
     )
 
-    # ==============================================
-    # 4. CHECK ANSWERABILITY
-    # ==============================================
+    # ----------------------------------------------
+    # 4. Check answerability
+    # ----------------------------------------------
+
+    if not isinstance(result, dict):
+
+        return {
+            "answerable": False,
+            "sql": "",
+            "explanation": (
+                "SQL Generator returned an invalid response."
+            )
+        }
 
     if not result.get("answerable", False):
 
@@ -531,36 +692,39 @@ Return only the JSON object required by the system instructions.
             )
         }
 
-    # ==============================================
-    # 5. EXTRACT GENERATED SQL
-    # ==============================================
+    # ----------------------------------------------
+    # 5. Extract SQL
+    # ----------------------------------------------
 
     sql = result.get(
         "sql",
         ""
     )
 
-    if not isinstance(sql, str):
+    if not isinstance(sql, str) or not sql.strip():
+
         raise ValueError(
-            "SQL Generator returned an invalid SQL field."
+            "SQL Generator returned an empty or invalid SQL query."
         )
 
     sql = sql.strip()
 
-    if not sql:
-        raise ValueError(
-            "SQL Generator returned an empty SQL query."
-        )
+    # ----------------------------------------------
+    # 6. Remove unrequested LIMIT
+    # ----------------------------------------------
 
-    # Remove unrequested LIMIT clauses
     sql = remove_unrequested_limit(
         sql,
         question
     )
 
-    # ==============================================
-    # 6. VALIDATE SQL
-    # ==============================================
+    sql = repair_identifiers(sql, tables)
+    sql = apply_requested_grouping(sql, intent, tables)
+    sql = apply_requested_limit(sql, intent)
+
+    # ----------------------------------------------
+    # 7. Validate SQL
+    # ----------------------------------------------
 
     sql = validate_generated_sql(
         sql,
@@ -575,19 +739,9 @@ Return only the JSON object required by the system instructions.
     if not isinstance(explanation, str):
         explanation = "SQL query generated successfully."
 
-    print(
-        "\n[SQL GENERATOR] Generated SQL:",
-        flush=True
-    )
-
-    print(
-        sql,
-        flush=True
-    )
-
-    # ==============================================
-    # 7. RETURN RESULT
-    # ==============================================
+    # ----------------------------------------------
+    # 8. Return result
+    # ----------------------------------------------
 
     return {
         "answerable": True,

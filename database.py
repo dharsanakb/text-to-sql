@@ -17,7 +17,9 @@ def clean_table_name(filename):
 
 
 def create_database(uploaded_files):
-    conn = sqlite3.connect(":memory:")
+    # check_same_thread=False lets a web backend create the database in one
+    # worker thread and execute queries from another request thread.
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     used_names = set()
 
     for file in uploaded_files:

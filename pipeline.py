@@ -252,9 +252,10 @@ def run_pipeline(question, schema, conn):
             "generation": generated,
             "refinement": refined,
             "sql": final_sql,
-            "explanation": refined.get(
-                "explanation",
-                generated.get("explanation", "")
+            "explanation": (
+                refined.get("explanation")
+                or generated.get("explanation")
+                or "SQL query generated and validated."
             ),
             "validated": True
         }
