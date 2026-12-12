@@ -17,8 +17,8 @@ from agents.refiner_agent import execute_readonly
 from database import create_database, extract_schema
 from pipeline import run_pipeline
 
-HOST = "0.0.0.0"
-PORT = int(os.environ.get("PORT", 8501))
+HOST = "127.0.0.1"
+PORT = 8501
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 JOBS = {}
